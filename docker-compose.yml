@@ -1,0 +1,19 @@
+services:
+  teapot-api:
+    build: .
+    container_name: teapot-lid-matching
+    ports:
+      - "8000:8000"
+    environment:
+      TEAPOT_DB: /data/teapot.db
+    volumes:
+      - teapot-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  teapot-data:
