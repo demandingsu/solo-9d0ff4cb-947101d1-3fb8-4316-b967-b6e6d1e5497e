@@ -71,10 +71,15 @@ SCHEMA_STATEMENTS = [
         observed_version INTEGER NOT NULL,
         max_sets_before  INTEGER,
         max_sets_if_done INTEGER,
+        receipt_version  INTEGER,
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )
     """,
 ]
+
+# 回执格式版本：旧版流水没有该列（读出为 NULL），新版成功排除会写入 2。
+# 新增列而不是改写旧行，既能保留旧流水原样，又能在任意一次重启后区分新旧回执。
+RECEIPT_VERSION = 2
 
 
 def get_db_path() -> str:
@@ -101,6 +106,23 @@ def init_db(conn: sqlite3.Connection) -> None:
     # autocommit 模式下 DDL 直接生效，无需显式事务
     for statement in SCHEMA_STATEMENTS:
         conn.execute(statement)
+    _migrate_attempts_receipt_version(conn)
+
+
+def _migrate_attempts_receipt_version(conn: sqlite3.Connection) -> None:
+    """给旧库补上 receipt_version 列；旧行保持 NULL，不做任何回填。
+
+    这样旧版写入的成功排除流水原样留在库里，查询时据 NULL 标记
+    “排除后套数未知”，重启后依然可区分。
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
+    if "receipt_version" not in columns:
+        try:
+            conn.execute("ALTER TABLE attempts ADD COLUMN receipt_version INTEGER")
+        except sqlite3.OperationalError as exc:
+            # 多进程同时首次升级时可能已被另一进程加上
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def get_conn() -> Iterator[sqlite3.Connection]:

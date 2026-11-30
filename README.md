@@ -12,7 +12,10 @@
    和一种达到该套数的配对（`GET /batches/{batch_no}/matching`）。
 3. **试配登记**（师傅任选一对尚未成套、口径相合且未被排除的壶身和盖）：
    - **试不合 `fit_ok=false`**：排除这一对（写入 `exclusions`），
-     两件仍为余件，可各自另配；
+     两件仍为余件，可各自另配。回执的 `max_sets_before` 是**排除前**
+     余件最多套数（该对此时仍可配），`max_sets_if_done` 是**仅排除该对后**
+     余件最多套数；两者在入账当时算好随流水保存，之后补录新件或再登记
+     试配都不会改写；
    - **试合 `fit_ok=true`**：先锁定这一对，对剩余余件重新求最大匹配，
      **仅当 `1 + 剩余最大匹配 == 原最大套数`**（即该对属于某个最优匹配）
      才登记成套；否则拒绝，两件保持余件。
@@ -91,6 +94,24 @@ POST /batches/demo/attempts
 `CALIBER_MISMATCH` / `PAIR_EXCLUDED` / `WOULD_REDUCE_MAX_SETS` /
 `PIECE_EXISTS` / `BATCH_EXISTS` / `INVALID_CALIBER_RANGE`。
 
+### 回执套数字段（历史快照）
+
+`max_sets_before` / `max_sets_if_done` 都取自**该笔入账当时**的状态：
+
+| 结果 | `max_sets_before` | `max_sets_if_done` |
+| --- | --- | --- |
+| `excluded`（试不合） | 排除前余件最多套数 | 仅排除该对后余件最多套数 |
+| `matched`（试合） | 登记成套前余件最多套数 | 锁定该对后的套数（含该对） |
+| `rejected` | 拒绝分支能算出的对照值，否则 null | 同上 |
+
+即时回执与事后 `GET /batches/{b}/attempts` 都读这条流水里的数，后续补录
+新件或再登记试配不会改变历史回执。
+
+**旧版流水兼容**：旧版本写入的成功排除记录没有“排除后套数”快照
+（库中 `attempts.receipt_version` 为 NULL）。这些行原样保留、不回填；
+查询时 `max_sets_if_done` 返回 `null`，并在 `reason` 末尾注明
+“旧版回执……无法追溯重算”。改名/重启都不会把新旧回执混淆。
+
 ## 数据模型（SQLite）
 
 - `batches`：批次，含单调递增的 `state_version`（成套/排除成功才 +1）
@@ -98,7 +119,9 @@ POST /batches/demo/attempts
 - `lids`：盖（件号、实测口径）
 - `exclusions`：试不合排除的壶身-盖对（唯一约束防重复）
 - `matched_sets`：已登记成套（壶身、盖各有唯一约束，保证一件只能成套一次）
-- `attempts`：全部试配回报流水，含 `outcome`、拒绝原因、新旧版本对照
+- `attempts`：全部试配回报流水，含 `outcome`、拒绝原因、新旧版本对照、
+  入账当时的 `max_sets_before` / `max_sets_if_done` 与回执版本
+  `receipt_version`（旧版成功排除行为 NULL）
 
 ## 测试
 
@@ -107,6 +130,8 @@ pip install pytest
 python -m pytest tests/ -v
 ```
 
-- `tests/test_matching.py`：最大匹配、排除边、成套可行性判定等算法单测；
+- `tests/test_matching.py`：最大匹配、排除边、排除前后套数计算、
+  成套可行性判定等算法单测；
 - `tests/test_api.py`：录入/查询、试合试不合规则、拒绝保留原记录、
-  旧单版本标记、并发回报串行化、端到端全流程共 13 个 API 测试。
+  试不合回执的排除前后套数、后续补录不改变历史回执、旧版排除流水标记未知、
+  旧单版本标记、并发回报串行化、端到端全流程。

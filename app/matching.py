@@ -105,6 +105,34 @@ def maximum_matching_pairs(
     return size, pairs
 
 
+def max_sets_without_pair(
+    bodies: list[Body],
+    lids: list[Lid],
+    excluded_pairs: set[tuple[int, int]],
+    matched_body_ids: set[int],
+    matched_lid_ids: set[int],
+    body_id: int,
+    lid_id: int,
+) -> tuple[int, int]:
+    """计算“仅排除指定一对”前后的余件最多套数。
+
+    与试合不同，试不合排除一对后两件仍是余件，只是它们之间不再连边；
+    因此返回 (排除前 M, 仅排除该对后 M')。调用方须保证该对当前是余件图上
+    的合法边（口径相合、未排除、双方未成套）。
+    """
+    adjacency = build_adjacency(
+        bodies, lids, excluded_pairs, matched_body_ids, matched_lid_ids
+    )
+    before, _ = maximum_matching(adjacency)
+    # 只拿掉这一条边；两件本身仍是余件，还能各自配别的件
+    residual_adjacency = {
+        bid: [other_lid for other_lid in neighbors if (bid, other_lid) != (body_id, lid_id)]
+        for bid, neighbors in adjacency.items()
+    }
+    after, _ = maximum_matching(residual_adjacency)
+    return before, after
+
+
 def can_match_together(
     bodies: list[Body],
     lids: list[Lid],

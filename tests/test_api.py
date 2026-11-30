@@ -6,8 +6,6 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from app.database import get_db_path
-
 
 @pytest.fixture()
 def client(tmp_path) -> TestClient:
@@ -26,6 +24,7 @@ def client(tmp_path) -> TestClient:
 
     app.dependency_overrides[database.get_conn] = _override_get_conn
     with TestClient(app) as c:
+        c.db_path = str(db_file)
         yield c
     app.dependency_overrides.clear()
 
@@ -342,3 +341,130 @@ def test_full_workflow_to_completion(client: TestClient) -> None:
     assert final["max_sets"] == 0
     assert final["free_bodies"] == 0 and final["free_lids"] == 0
     assert len(final["matched_sets"]) == 3
+
+
+# ---------- 试不合回执：排除前后两类套数 ----------
+def _exclude(client: TestClient, body: str, lid: str, **extra) -> dict:
+    r = client.post(
+        "/batches/B2026-01/attempts",
+        json={"body_piece_no": body, "lid_piece_no": lid, "fit_ok": False, **extra},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_excluded_receipt_records_before_and_after_exclusion(client: TestClient) -> None:
+    """排除唯一能配成的一对时，排除后套数必须下降，而不是沿用排除前套数。"""
+    client.post("/batches", json={"batch_no": "B2026-01"})
+    # 两个壶身各自只能配一个盖；B1-L1 是唯一能凑成第一套的边
+    client.post("/batches/B2026-01/bodies",
+                json={"piece_no": "B1", "min_caliber": 8.0, "max_caliber": 8.1})
+    client.post("/batches/B2026-01/bodies",
+                json={"piece_no": "B2", "min_caliber": 9.0, "max_caliber": 9.1})
+    client.post("/batches/B2026-01/lids", json={"piece_no": "L1", "caliber": 8.05})
+    client.post("/batches/B2026-01/lids", json={"piece_no": "L2", "caliber": 9.05})
+    assert client.get("/batches/B2026-01/matching").json()["max_sets"] == 2
+
+    receipt = _exclude(client, "B1", "L1")
+    assert receipt["outcome"] == "excluded"
+    assert receipt["max_sets_before"] == 2
+    assert receipt["max_sets_if_done"] == 1
+    assert "排除前余件最多可配 2 套" in receipt["reason"]
+    assert "仅排除该对后余件最多可配 1 套" in receipt["reason"]
+    # 与查询结果一致：排掉的确实是那一套
+    assert client.get("/batches/B2026-01/matching").json()["max_sets"] == 1
+
+
+def test_excluded_receipt_survives_later_entries_and_attempts(client: TestClient) -> None:
+    """即时回执和事后流水的数字都取自入账当时，后续补录/试配不改变历史。"""
+    _seed_batch(client)
+    receipt = _exclude(client, "B2", "L3")
+    assert receipt["max_sets_before"] == 3
+    assert receipt["max_sets_if_done"] == 3  # L3 是冗余边
+
+    # 补录能提高当前最大套数的新件，并继续登记试配
+    client.post("/batches/B2026-01/bodies",
+                json={"piece_no": "B4", "min_caliber": 8.0, "max_caliber": 9.0})
+    client.post("/batches/B2026-01/lids", json={"piece_no": "L4", "caliber": 8.5})
+    assert client.get("/batches/B2026-01/matching").json()["max_sets"] == 4
+    client.post("/batches/B2026-01/attempts",
+                json={"body_piece_no": "B4", "lid_piece_no": "L4", "fit_ok": True})
+
+    log = client.get("/batches/B2026-01/attempts").json()
+    old = next(a for a in log if a["id"] == receipt["id"])
+    assert old["max_sets_before"] == 3
+    assert old["max_sets_if_done"] == 3
+    assert old == receipt  # 除 version_stale 外与即时回执逐字段一致
+
+
+def test_legacy_exclusion_receipt_marks_after_count_unknown(client: TestClient) -> None:
+    """旧版成功排除流水：不迁移、不重算，排除后套数标为未知并说明原因。"""
+    _seed_batch(client)
+    from app import database
+
+    db_path = client.db_path
+    # 直接模拟旧版写入：只有排除前套数，没有 receipt_version
+    conn = database.connect(db_path)
+    try:
+        batch_id = conn.execute(
+            "SELECT id FROM batches WHERE batch_no = 'B2026-01'"
+        ).fetchone()["id"]
+        body_id = conn.execute(
+            "SELECT id FROM bodies WHERE batch_id = ? AND piece_no = 'B2'",
+            (batch_id,),
+        ).fetchone()["id"]
+        lid_id = conn.execute(
+            "SELECT id FROM lids WHERE batch_id = ? AND piece_no = 'L3'",
+            (batch_id,),
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO exclusions (batch_id, body_id, lid_id) VALUES (?, ?, ?)",
+            (batch_id, body_id, lid_id),
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO attempts (
+                batch_id, body_piece_no, lid_piece_no, fit_ok, outcome,
+                reason, observed_version, max_sets_before, max_sets_if_done
+            ) VALUES (?, 'B2', 'L3', 0, 'excluded',
+                      '试不合，已排除该对；当前余件最多仍可配 3 套', 1, 3, 3)
+            """,
+            (batch_id,),
+        )
+        legacy_id = cur.lastrowid
+    finally:
+        conn.close()
+
+    # 模拟服务重启：全新连接重新建库/迁移，旧行保持 NULL 可区分
+    restarted = database.connect(db_path)
+    try:
+        database.init_db(restarted)
+        assert restarted.execute(
+            "SELECT receipt_version FROM attempts WHERE id = ?", (legacy_id,)
+        ).fetchone()["receipt_version"] is None
+    finally:
+        restarted.close()
+
+    log = client.get("/batches/B2026-01/attempts").json()
+    old = next(a for a in log if a["id"] == legacy_id)
+    assert old["outcome"] == "excluded"
+    assert old["max_sets_before"] == 3
+    assert old["max_sets_if_done"] is None
+    assert "旧版回执" in old["reason"]
+    assert "未记录" in old["reason"]
+    # 库里的旧行保持原样（未回填、未改写）
+    check = database.connect(db_path)
+    try:
+        stored = check.execute(
+            "SELECT max_sets_before, max_sets_if_done, receipt_version "
+            "FROM attempts WHERE id = ?",
+            (legacy_id,),
+        ).fetchone()
+    finally:
+        check.close()
+    assert tuple(stored) == (3, 3, None)
+    # 同一库里新登记的成功排除仍带完整两项套数，可与旧回执区分
+    fresh = _exclude(client, "B2", "L1")
+    assert fresh["max_sets_before"] == 3
+    assert fresh["max_sets_if_done"] is not None
+    assert "旧版回执" not in (fresh["reason"] or "")

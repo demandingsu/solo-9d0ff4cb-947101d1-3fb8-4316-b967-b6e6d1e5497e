@@ -136,8 +136,16 @@ class AttemptOut(BaseModel):
     expected_version: int | None
     observed_version: int = Field(..., description="判定时依据的最新已入账版本")
     version_stale: bool = Field(..., description="回报版本是否落后于最新已入账版本")
-    max_sets_before: int | None
-    max_sets_if_done: int | None
+    max_sets_before: int | None = Field(
+        None, description="入账当时：排除/试合前的余件最多套数（历史值，不随后续录入变化）"
+    )
+    max_sets_if_done: int | None = Field(
+        None,
+        description=(
+            "入账当时：试不合=仅排除该对后的余件最多套数；试合=锁定该对后的套数（含该对）。"
+            "旧版成功排除流水未记录该值，查询时返回 null 并在 reason 中说明"
+        ),
+    )
     created_at: str
 
 

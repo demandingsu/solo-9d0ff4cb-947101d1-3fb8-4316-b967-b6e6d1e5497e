@@ -123,3 +123,22 @@ def test_empty_inventory() -> None:
     size, pairs = maximum_matching_pairs([], [], set(), set(), set())
     assert size == 0
     assert pairs == []
+
+
+def test_max_sets_without_pair_counts_both_sides_of_exclusion() -> None:
+    from app.matching import max_sets_without_pair
+
+    # 唯一能配成的一对：B1 只接受 L1，B2 只接受 L2；排除 B1-L1 后只剩 1 套
+    bodies = make_bodies([("B1", 8.0, 8.1), ("B2", 9.0, 9.1)])
+    lids = make_lids([("L1", 8.05), ("L2", 9.05)])
+    before, after = max_sets_without_pair(bodies, lids, set(), set(), set(), 1, 1)
+    assert before == 2
+    assert after == 1
+
+    # 冗余边：排除 B1-L1 后仍能配 2 套（B1-L2, B2-L1）
+    bodies2 = make_bodies([("B1", 8.0, 9.0), ("B2", 8.0, 9.0)])
+    lids2 = make_lids([("L1", 8.2), ("L2", 8.3)])
+    assert max_sets_without_pair(bodies2, lids2, set(), set(), set(), 1, 1) == (2, 2)
+
+    # 已成套的件不在余件图上：排除后的计算也不把它们算回来（余件只剩 B2）
+    assert max_sets_without_pair(bodies2, lids2, set(), {1}, {1}, 2, 1) == (1, 1)

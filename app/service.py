@@ -14,7 +14,7 @@ import threading
 from typing import Any
 
 from . import matching
-from .database import init_db
+from .database import RECEIPT_VERSION, init_db
 
 # 进程内串行化所有写操作；多 worker 部署时再由 SQLite 写锁兜底
 _write_lock = threading.RLock()
@@ -232,14 +232,15 @@ def _insert_attempt(
     observed_version: int,
     max_sets_before: int | None,
     max_sets_if_done: int | None,
+    receipt_version: int | None = None,
 ) -> int:
     cur = conn.execute(
         """
         INSERT INTO attempts (
             batch_id, body_piece_no, lid_piece_no, fit_ok, outcome,
             reason_code, reason, expected_version, observed_version,
-            max_sets_before, max_sets_if_done
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            max_sets_before, max_sets_if_done, receipt_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             batch_id,
@@ -253,6 +254,7 @@ def _insert_attempt(
             observed_version,
             max_sets_before,
             max_sets_if_done,
+            receipt_version,
         ),
     )
     return cur.lastrowid
@@ -348,18 +350,20 @@ def register_attempt(
                     f"壶身 {body_piece_no!r} 与盖 {lid_piece_no!r} 此前试不合已被排除，两件仍可各自另配，但此对不再登记",
                 )
 
-            can_do, max_before, max_if_done, _ = matching.can_match_together(
-                snap["bodies"],
-                snap["lids"],
-                snap["excluded_pairs"],
-                snap["matched_body_ids"],
-                snap["matched_lid_ids"],
-                body_id,
-                lid_id,
-            )
-
             if not fit_ok:
-                # 试不合：排除这一对，两件仍可各自另配
+                # 试不合：排除这一对，两件仍可各自另配。
+                # 排除前套数按“仍是余件、仅少这一条边”的图计算；排除后套数
+                # 按“这对真正出局”的图计算。两者与排除一同入账，之后补录
+                # 新件或再登记试配都不会改写这条历史回执。
+                max_before, max_after = matching.max_sets_without_pair(
+                    snap["bodies"],
+                    snap["lids"],
+                    snap["excluded_pairs"],
+                    snap["matched_body_ids"],
+                    snap["matched_lid_ids"],
+                    body_id,
+                    lid_id,
+                )
                 cur = conn.execute(
                     "INSERT INTO exclusions (batch_id, body_id, lid_id) VALUES (?, ?, ?)",
                     (batch_id, body_id, lid_id),
@@ -368,8 +372,10 @@ def register_attempt(
                 attempt_id = _insert_attempt(
                     conn, batch_id, body_piece_no, lid_piece_no, False,
                     "excluded", None,
-                    f"试不合，已排除该对；当前余件最多仍可配 {max_before} 套",
-                    expected_version, observed_version, max_before, max_before,
+                    f"试不合，已排除该对；排除前余件最多可配 {max_before} 套，"
+                    f"仅排除该对后余件最多可配 {max_after} 套",
+                    expected_version, observed_version, max_before, max_after,
+                    RECEIPT_VERSION,
                 )
                 conn.execute(
                     "UPDATE exclusions SET attempt_id = ? WHERE id = ?",
@@ -386,6 +392,15 @@ def register_attempt(
                 return _attempt_out(row, batch_no, stale)
 
             # 试合：只有这对加上余件仍能配出原先的最多套数才登记成套
+            can_do, max_before, max_if_done, _ = matching.can_match_together(
+                snap["bodies"],
+                snap["lids"],
+                snap["excluded_pairs"],
+                snap["matched_body_ids"],
+                snap["matched_lid_ids"],
+                body_id,
+                lid_id,
+            )
             if not can_do:
                 return reject(
                     "WOULD_REDUCE_MAX_SETS",
@@ -405,6 +420,7 @@ def register_attempt(
                 "matched", None,
                 f"试合并登记成套；登记前余件最多 {max_before} 套，登记后余件最多 {max_if_done - 1} 套",
                 expected_version, observed_version, max_before, max_if_done,
+                RECEIPT_VERSION,
             )
             conn.execute(
                 "UPDATE matched_sets SET attempt_id = ? WHERE id = ?",
@@ -425,6 +441,32 @@ def register_attempt(
 
 
 def _attempt_out(row: sqlite3.Row, batch_no: str, stale: bool) -> dict[str, Any]:
+    """即时回执：与查流水共用同一套输出逻辑，保证两次读取数字一致。"""
+    return _ok_attempt_out(row, batch_no, stale)
+
+
+def _ok_attempt_out(
+    row: sqlite3.Row, batch_no: str, stale: bool
+) -> dict[str, Any]:
+    """成功回执（即时返回与事后查流水共用）。
+
+    成功排除（excluded）沿用原回执字段：``max_sets_before`` = 排除前余件
+    最多套数，``max_sets_if_done`` = 仅排除该对后余件最多套数。两者都是
+    入账当时算好存下的，之后补录新件或再登记试配都不重算。
+
+    旧版流水没有 ``receipt_version``，当时只记了排除前套数、没有记录排除后
+    套数；查询时把 ``max_sets_if_done`` 标为未知（null），并在 ``reason``
+    里说明原因，不拿今天的库存冒充当时的数字。
+    """
+    legacy_exclusion = (
+        row["outcome"] == "excluded" and row["receipt_version"] is None
+    )
+    reason = row["reason"]
+    if legacy_exclusion:
+        reason = (
+            f"{reason}（旧版回执：未记录仅排除该对后的余件最多套数，"
+            "且事后库存可能已变化，无法追溯重算；max_sets_if_done 标记为未知）"
+        )
     return {
         "id": row["id"],
         "batch_no": batch_no,
@@ -433,42 +475,33 @@ def _attempt_out(row: sqlite3.Row, batch_no: str, stale: bool) -> dict[str, Any]
         "fit_ok": bool(row["fit_ok"]),
         "outcome": row["outcome"],
         "reason_code": row["reason_code"],
-        "reason": row["reason"],
+        "reason": reason,
         "expected_version": row["expected_version"],
         "observed_version": row["observed_version"],
         "version_stale": stale,
         "max_sets_before": row["max_sets_before"],
-        "max_sets_if_done": row["max_sets_if_done"],
+        "max_sets_if_done": None if legacy_exclusion else row["max_sets_if_done"],
         "created_at": row["created_at"],
     }
 
 
 def list_attempts(conn: sqlite3.Connection, batch_no: str) -> list[dict[str, Any]]:
-    """回报流水（含被拒绝的回报），按时间先后排列。"""
+    """回报流水（含被拒绝的回报），按时间先后排列。
+
+    每条回执都取其入账当时保存的套数；之后补录新件或再登记试配都不会改变
+    历史回执。
+    """
     batch = get_batch(conn, batch_no)
     rows = conn.execute(
         "SELECT * FROM attempts WHERE batch_id = ? ORDER BY id", (batch["id"],)
     ).fetchall()
     return [
-        {
-            "id": r["id"],
-            "batch_no": batch_no,
-            "body_piece_no": r["body_piece_no"],
-            "lid_piece_no": r["lid_piece_no"],
-            "fit_ok": bool(r["fit_ok"]),
-            "outcome": r["outcome"],
-            "reason_code": r["reason_code"],
-            "reason": r["reason"],
-            "expected_version": r["expected_version"],
-            "observed_version": r["observed_version"],
-            "version_stale": (
-                r["expected_version"] is not None
-                and r["expected_version"] != r["observed_version"]
-            ),
-            "max_sets_before": r["max_sets_before"],
-            "max_sets_if_done": r["max_sets_if_done"],
-            "created_at": r["created_at"],
-        }
+        _ok_attempt_out(
+            r,
+            batch_no,
+            r["expected_version"] is not None
+            and r["expected_version"] != r["observed_version"],
+        )
         for r in rows
     ]
 
